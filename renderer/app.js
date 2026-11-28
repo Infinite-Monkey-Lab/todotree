@@ -10,6 +10,7 @@ const statusNames = {
   abandoned: "放弃",
 };
 const MIN_ZONE_BODY_HEIGHT = 44;
+const MAX_HISTORY_DEPTH = 20;
 let items = [],
   blocks,
   filePath = "",
@@ -23,9 +24,12 @@ let editVersion = 0,
   filter = "all",
   query = "";
 let undoStack = [],
+  redoStack = [],
   dragging = false,
   resizing = false,
-  switching = false;
+  switching = false,
+  renderedDay = M.localDate(),
+  fitRafPending = false;
 
 const pref = (key, fallback) => {
   try {
@@ -37,7 +41,9 @@ const pref = (key, fallback) => {
 const keep = (key, value) => {
   try {
     localStorage.setItem("todotree." + key, JSON.stringify(value));
-  } catch (_) {}
+  } catch (_) {
+    /* 忽略受限环境下的 localStorage 写入失败 */
+  }
 };
 
 let zoneOrder = pref(
@@ -49,8 +55,9 @@ if (
   zoneOrder.length !== 4 ||
   new Set(zoneOrder).size !== 4 ||
   zoneOrder.some((id) => !M.zones.some((z) => z.id === id))
-)
+) {
   zoneOrder = M.zones.map((z) => z.id);
+}
 
 let closedZones = pref("closedZones", []),
   heights = {};
@@ -61,14 +68,71 @@ const dirty = () => editVersion !== savedVersion;
 // 仅已结算的紧急任务置顶，60 秒缓冲期内保持原位不跳顶，防止连续点击误触别行
 const ordered = (a, b) =>
   Number(!!b.pinnedUrgent) - Number(!!a.pinnedUrgent) || a.order - b.order;
-const children = (id) => items.filter((i) => i.parentId === id).sort(ordered);
 const active = (item) => !["done", "abandoned", "goal"].includes(item.status);
+
+/** 一次遍历构建节点索引与子节点映射，消除大任务树渲染时的 O(N^2) 过滤开销。 */
+function buildTreeIndex(list) {
+  const byId = new Map();
+  const childrenByParent = new Map();
+  for (const item of list) {
+    byId.set(item.id, item);
+  }
+  for (const item of list) {
+    const key = item.parentId ?? null;
+    let bucket = childrenByParent.get(key);
+    if (!bucket) {
+      bucket = [];
+      childrenByParent.set(key, bucket);
+    }
+    bucket.push(item);
+  }
+  for (const bucket of childrenByParent.values()) {
+    bucket.sort(ordered);
+  }
+  return { byId, childrenByParent };
+}
 
 function syncPinnedUrgent(list) {
   for (const item of list) {
     if (!item.statusChangedAt) {
       item.pinnedUrgent = item.status === "urgent" && item.zone !== "goals";
     }
+  }
+}
+
+/** 快速 O(N) 预检是否存在已到期的 60 秒待结算任务，避免每秒无意义深拷贝。 */
+function hasDueSettle(list, now = Date.now()) {
+  for (const item of list) {
+    if (
+      item.statusChangedAt &&
+      item.zone !== "goals" &&
+      now - item.statusChangedAt >= 60000
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** 合并同帧多次 fitLastZone 调度，避免窗口连续缩放引发高频重排。 */
+function scheduleFitLastZone() {
+  if (fitRafPending) return;
+  fitRafPending = true;
+  requestAnimationFrame(() => {
+    fitRafPending = false;
+    fitLastZone();
+  });
+}
+
+function updateTodayBanner() {
+  renderedDay = M.localDate();
+  const todayEl = $("today");
+  if (todayEl) {
+    todayEl.textContent = new Intl.DateTimeFormat("zh-CN", {
+      month: "long",
+      day: "numeric",
+      weekday: "long",
+    }).format(new Date());
   }
 }
 
@@ -103,10 +167,14 @@ function hideNotice() {
 function serialize() {
   return M.serialize(items, blocks);
 }
+function pushUndoSnapshot(snapshot) {
+  undoStack.push(snapshot);
+  if (undoStack.length > MAX_HISTORY_DEPTH) undoStack.shift();
+}
 function mutate(action, customStateText = null) {
   if (!ready || switching) return;
-  undoStack.push(clone(items));
-  if (undoStack.length > 20) undoStack.shift();
+  pushUndoSnapshot(clone(items));
+  redoStack = [];
   action();
   editVersion++;
   render();
@@ -222,6 +290,7 @@ function acceptLoaded(result) {
   blocked = false;
   editVersion = savedVersion = 0;
   undoStack = [];
+  redoStack = [];
   hideNotice();
   $("file-path-bar").textContent = filePath.split(/[\\/]/).pop();
   $("file-path-bar").title = filePath + "（点击切换任务文件）";
@@ -239,18 +308,20 @@ function acceptLoaded(result) {
 }
 
 async function reload() {
+  if (switching) return;
   if (!(await allowDiscard("载入文件版本？"))) return;
   switching = true;
   try {
     acceptLoaded(await api.load());
   } catch (e) {
-    notice(e.message);
+    notice(e.message || "重新读取文件失败");
   } finally {
     switching = false;
   }
 }
 
 async function switchFile() {
+  if (switching) return;
   $("settings").open = false;
   if (!(await allowDiscard("切换任务文件？"))) return;
   switching = true;
@@ -258,9 +329,20 @@ async function switchFile() {
     const result = await api.changeFile();
     if (result) acceptLoaded(result);
   } catch (e) {
-    notice(e.message);
+    notice(e.message || "切换任务文件失败");
   } finally {
     switching = false;
+  }
+}
+
+async function openBackupFolder() {
+  try {
+    const errText = await api.openBackups();
+    if (typeof errText === "string" && errText.trim()) {
+      notice("无法打开备份目录：" + errText);
+    }
+  } catch (e) {
+    notice(e.message || "无法打开备份目录");
   }
 }
 
@@ -268,9 +350,10 @@ function setStatus(item, status, cascade = true) {
   if (item.status === status) return;
   mutate(() => {
     const targets = cascade ? [item, ...M.descendants(items, item.id)] : [item];
+    const now = Date.now();
     for (const target of targets) {
       target.status = status;
-      target.statusChangedAt = Date.now();
+      target.statusChangedAt = now;
     }
   });
 }
@@ -300,10 +383,9 @@ async function addChild(item) {
     title: "添加子任务",
     description: "属于：" + item.text,
   });
-  if (result)
+  if (result) {
     mutate(() => {
       item.collapsed = false;
-      const isUrgent = false;
       items.push({
         id: M.id(),
         ...result,
@@ -318,9 +400,10 @@ async function addChild(item) {
         collapsed: false,
         order: nextOrder(),
         statusChangedAt: null,
-        pinnedUrgent: isUrgent,
+        pinnedUrgent: false,
       });
     });
+  }
 }
 
 function nextOrder() {
@@ -336,7 +419,10 @@ function addItem() {
     $("new-todo-input").focus();
     return;
   }
-  if (ddl && !M.validDate(ddl)) return;
+  if (ddl && !M.validDate(ddl)) {
+    state("截止日期格式无效", "error");
+    return;
+  }
   mutate(() => {
     items.push({
       id: M.id(),
@@ -355,7 +441,7 @@ function addItem() {
       statusChangedAt: null,
       pinnedUrgent: false,
     });
-    const parent = items.find((i) => i.id === parentId);
+    const parent = parentId ? items.find((i) => i.id === parentId) : null;
     if (parent) parent.collapsed = false;
     closedZones = closedZones.filter((id) => id !== zone);
     keep("closedZones", closedZones);
@@ -412,6 +498,23 @@ function clearZone(zoneId) {
   );
 }
 
+/** 校验并重排分区顺序，防止外部拖入未知 text/zone 数据破坏 zoneOrder。 */
+function reorderZone(fromZone, targetZone) {
+  if (
+    !fromZone ||
+    fromZone === targetZone ||
+    !zoneOrder.includes(fromZone) ||
+    !zoneOrder.includes(targetZone)
+  ) {
+    return false;
+  }
+  zoneOrder.splice(zoneOrder.indexOf(fromZone), 1);
+  zoneOrder.splice(zoneOrder.indexOf(targetZone), 0, fromZone);
+  keep("zoneOrder", zoneOrder);
+  render();
+  return true;
+}
+
 async function menu(item, x, y) {
   await api.beginTransientEdit();
   const root = $("context-menu");
@@ -425,8 +528,9 @@ async function menu(item, x, y) {
     actions.push(["升级为独立根任务", () => promoteToRoot(item)]);
   }
   actions.push(["sep"]);
-  for (const status of ["pending", "done", "urgent", "goal", "abandoned"])
+  for (const status of ["pending", "done", "urgent", "goal", "abandoned"]) {
     actions.push(["设为" + statusNames[status], () => setStatus(item, status)]);
+  }
   actions.push(["sep"]);
   if (hasSubtasks) {
     actions.push([
@@ -468,29 +572,31 @@ async function menu(item, x, y) {
   root.querySelector("button")?.focus();
 }
 
-function updateParentSelect() {
+function updateParentSelect(treeIndex = null) {
   const select = $("parent-select"),
     previous = select.value;
   select.replaceChildren(new Option("-- 根 --", ""));
   const currentZone = $("zone-select").value;
+  const { byId, childrenByParent } = treeIndex || buildTreeIndex(items);
+
   function add(parentId, depth = 0) {
-    for (const item of children(parentId).filter(
-      (i) => i.zone === currentZone,
-    )) {
+    const kids = childrenByParent.get(parentId) || [];
+    for (const item of kids) {
+      if (item.zone !== currentZone) continue;
       const prefix = depth > 0 ? "　".repeat(Math.min(depth - 1, 5)) + "├ " : "";
       select.add(new Option(prefix + item.text, item.id));
       add(item.id, depth + 1);
     }
   }
+
   // 跨分区父任务下的子任务也列出可选
-  for (const item of items.filter(
-    (i) =>
-      i.zone === currentZone &&
-      i.parentId &&
-      items.find((p) => p.id === i.parentId)?.zone !== i.zone,
-  )) {
-    select.add(new Option("↳ " + item.text, item.id));
-    add(item.id, 1);
+  for (const item of items) {
+    if (item.zone !== currentZone || !item.parentId) continue;
+    const parent = byId.get(item.parentId);
+    if (!parent || parent.zone !== item.zone) {
+      select.add(new Option("↳ " + item.text, item.id));
+      add(item.id, 1);
+    }
   }
   add(null);
   select.value = [...select.options].some((o) => o.value === previous)
@@ -498,14 +604,14 @@ function updateParentSelect() {
     : "";
 }
 
-function matches(item) {
+function matches(item, todayStr) {
   const search = !query || item.text.toLocaleLowerCase().includes(query);
   return (
     search &&
     (filter === "all" ||
       (filter === "urgent"
         ? item.status === "urgent"
-        : active(item) && item.ddl && item.ddl <= M.localDate()))
+        : active(item) && item.ddl && item.ddl <= todayStr))
   );
 }
 
@@ -528,7 +634,8 @@ function fitLastZone() {
     Math.min(
       240,
       Math.floor(
-        (container.clientHeight - headerBudget) / Math.max(openSections.length, 1),
+        (container.clientHeight - headerBudget) /
+          Math.max(openSections.length, 1),
       ),
     ),
   );
@@ -576,16 +683,23 @@ async function persistZoneHeights() {
     const zId = sec.dataset.zoneId;
     const body = sec.querySelector(".zone-body");
     if (zId && body && body.offsetHeight) {
-      heights[zId] = Math.max(MIN_ZONE_BODY_HEIGHT, Math.round(body.offsetHeight));
+      heights[zId] = Math.max(
+        MIN_ZONE_BODY_HEIGHT,
+        Math.round(body.offsetHeight),
+      );
     }
   });
-  await api.saveZoneHeights(heights);
+  try {
+    await api.saveZoneHeights(heights);
+  } catch (_) {
+    /* 忽略非关键布局高度保存错误 */
+  }
 }
 
 function setupResizeHandle(handle, upperZoneId) {
   handle.addEventListener("dblclick", () => {
     heights = {};
-    void api.saveZoneHeights(heights);
+    void api.saveZoneHeights(heights).catch(() => {});
     render();
   });
   handle.addEventListener("pointerdown", (e) => {
@@ -651,16 +765,27 @@ function render() {
   );
   root.replaceChildren();
   $("undo-btn").disabled = !undoStack.length;
-  const work = items.filter(
-    (i) => i.status !== "goal" && i.status !== "abandoned",
-  );
-  const done = work.filter((i) => i.status === "done").length;
-  const percentage = work.length ? Math.round((done / work.length) * 100) : 0;
-  $("pending-count").textContent = items.filter(active).length;
-  $("urgent-count").textContent = items.filter(
-    (i) => i.status === "urgent",
-  ).length;
-  $("done-count").textContent = done;
+
+  const todayStr = M.localDate();
+  const treeIndex = buildTreeIndex(items);
+  const { byId, childrenByParent } = treeIndex;
+
+  let workCount = 0,
+    doneCount = 0,
+    pendingCount = 0,
+    urgentCount = 0;
+  for (const item of items) {
+    if (item.status !== "goal" && item.status !== "abandoned") {
+      workCount++;
+      if (item.status === "done") doneCount++;
+    }
+    if (active(item)) pendingCount++;
+    if (item.status === "urgent") urgentCount++;
+  }
+  const percentage = workCount ? Math.round((doneCount / workCount) * 100) : 0;
+  $("pending-count").textContent = pendingCount;
+  $("urgent-count").textContent = urgentCount;
+  $("done-count").textContent = doneCount;
   $("progress-value").replaceChildren(
     document.createTextNode(String(percentage)),
     element("span", "", "%"),
@@ -673,23 +798,28 @@ function render() {
   if ($("slim-progress-fill")) {
     $("slim-progress-fill").style.width = percentage + "%";
   }
-  $("overview-caption").textContent = work.length
-    ? "执行任务已完成 " + done + " / " + work.length + " · 不含目标与放弃项"
+  $("overview-caption").textContent = workCount
+    ? "执行任务已完成 " +
+      doneCount +
+      " / " +
+      workCount +
+      " · 不含目标与放弃项"
     : "写下第一件小事，就从这里开始";
 
-  const matched = items.filter(matches),
+  const matched = items.filter((item) => matches(item, todayStr)),
     visible = new Set(matched.map((i) => i.id)),
     filtered = !!query || filter !== "all";
-  if (filtered)
+  if (filtered) {
     for (const item of matched) {
-      let parent = items.find((i) => i.id === item.parentId);
+      let parent = item.parentId ? byId.get(item.parentId) : null;
       const seen = new Set();
       while (parent && !seen.has(parent.id)) {
         seen.add(parent.id);
         visible.add(parent.id);
-        parent = items.find((i) => i.id === parent.parentId);
+        parent = parent.parentId ? byId.get(parent.parentId) : null;
       }
     }
+  }
   $("stats").textContent = filtered
     ? matched.length + " 项匹配 / 共 " + items.length + " 项"
     : "共 " + items.length + " 项";
@@ -735,7 +865,6 @@ function render() {
       element("span", "zone-chevron", collapsed ? "▶" : "▼"),
     );
 
-    // 恢复历史版本一键「清除」按钮
     const clearBtn = button(
       "清除",
       `清空「${zone.name}」分区全部任务（支持 Ctrl+Z 撤回）`,
@@ -777,14 +906,11 @@ function render() {
         e.preventDefault();
         e.stopPropagation();
         dragging = false;
-        zoneOrder.splice(zoneOrder.indexOf(fromZone), 1);
-        zoneOrder.splice(zoneOrder.indexOf(zoneId), 0, fromZone);
-        keep("zoneOrder", zoneOrder);
-        render();
+        reorderZone(fromZone, zoneId);
         return;
       }
       if (taskId) {
-        const item = items.find((i) => i.id === taskId);
+        const item = byId.get(taskId);
         if (!item) return;
         e.preventDefault();
         e.stopPropagation();
@@ -824,17 +950,29 @@ function render() {
     const draw = (item, depth, number, isPhantomRoot = false) => {
       if (drawn.has(item.id) || (filtered && !visible.has(item.id))) return;
       drawn.add(item.id);
-      body.append(renderRow(item, depth, number, isPhantomRoot));
-      if (!item.collapsed || filtered)
-        children(item.id)
-          .filter((i) => i.zone === zoneId)
-          .forEach((child, index) => draw(child, depth + 1, index + 1, false));
+      const zoneKids = (childrenByParent.get(item.id) || []).filter(
+        (i) => i.zone === zoneId,
+      );
+      body.append(
+        renderRow(
+          item,
+          depth,
+          number,
+          isPhantomRoot,
+          zoneKids.length > 0,
+          todayStr,
+        ),
+      );
+      if (!item.collapsed || filtered) {
+        zoneKids.forEach((child, index) =>
+          draw(child, depth + 1, index + 1, false),
+        );
+      }
     };
 
     const topRoots = members.filter((i) => !i.parentId);
     const crossZoneRoots = members.filter(
-      (i) =>
-        i.parentId && items.find((p) => p.id === i.parentId)?.zone !== zoneId,
+      (i) => i.parentId && byId.get(i.parentId)?.zone !== zoneId,
     );
 
     topRoots.forEach((item, index) => {
@@ -846,12 +984,13 @@ function render() {
     const phantomGroups = new Map();
     for (const item of crossZoneRoots) {
       if (filtered && !visible.has(item.id)) continue;
-      if (!phantomGroups.has(item.parentId))
+      if (!phantomGroups.has(item.parentId)) {
         phantomGroups.set(item.parentId, []);
+      }
       phantomGroups.get(item.parentId).push(item);
     }
     for (const [pId, groupItems] of phantomGroups) {
-      const parent = items.find((p) => p.id === pId);
+      const parent = byId.get(pId);
       if (parent) {
         body.append(
           element(
@@ -869,7 +1008,7 @@ function render() {
       });
     }
 
-    if (!drawn.size)
+    if (!drawn.size) {
       body.append(
         element(
           "p",
@@ -884,6 +1023,7 @@ function render() {
               }[zoneId],
         ),
       );
+    }
     section.append(body);
 
     section.addEventListener("dragover", (e) => {
@@ -891,8 +1031,9 @@ function render() {
       section.classList.add("drag-over");
     });
     section.addEventListener("dragleave", (e) => {
-      if (!section.contains(e.relatedTarget))
+      if (!section.contains(e.relatedTarget)) {
         section.classList.remove("drag-over");
+      }
     });
     section.addEventListener("drop", (e) => {
       e.preventDefault();
@@ -901,12 +1042,9 @@ function render() {
       const from = e.dataTransfer.getData("text/zone"),
         taskId = e.dataTransfer.getData("text/task");
       if (from && from !== zoneId) {
-        zoneOrder.splice(zoneOrder.indexOf(from), 1);
-        zoneOrder.splice(zoneOrder.indexOf(zoneId), 0, from);
-        keep("zoneOrder", zoneOrder);
-        render();
+        reorderZone(from, zoneId);
       } else if (taskId) {
-        const item = items.find((i) => i.id === taskId);
+        const item = byId.get(taskId);
         if (!item || item.zone === zoneId) return;
         mutate(() => {
           for (const target of [item, ...M.descendants(items, item.id)]) {
@@ -943,16 +1081,22 @@ function render() {
     if (body) body.scrollTop = st;
   }
   root.scrollTop = scroll;
-  updateParentSelect();
+  updateParentSelect(treeIndex);
 }
 
-function renderRow(item, depth, number, isPhantomChild = false) {
+function renderRow(
+  item,
+  depth,
+  number,
+  isPhantomChild = false,
+  hasChildren = false,
+  todayStr = M.localDate(),
+) {
   const row = element("div", "node-row " + item.status);
   row.style.setProperty("--depth", depth);
   row.dataset.id = item.id;
   row.dataset.zone = item.zone;
   row.draggable = true;
-  const hasChildren = children(item.id).some((i) => i.zone === item.zone);
   const toggle = button(
     hasChildren ? (item.collapsed ? "▶" : "▼") : "",
     "展开或折叠子任务",
@@ -987,7 +1131,7 @@ function renderRow(item, depth, number, isPhantomChild = false) {
     "status-dot " + item.status,
   );
 
-  // 恢复父任务中文数字编号（一、二、三…）+ 子任务阿拉伯数字（1. 2. 3.）
+  // 父任务中文数字编号（一、二、三…）+ 子任务阿拉伯数字（1. 2. 3.）
   const numLabel =
     depth === 0 && !isPhantomChild ? M.toChineseNum(number) : number + ".";
   const numEl = element("span", "node-number zone-num-" + item.zone, numLabel);
@@ -999,11 +1143,11 @@ function renderRow(item, depth, number, isPhantomChild = false) {
   row.append(status, numEl, toggle, text);
 
   if (item.ddl) {
-    const overdue = active(item) && item.ddl < M.localDate();
+    const overdue = active(item) && item.ddl < todayStr;
     const deadline = element(
       "span",
       "deadline" + (overdue ? " overdue" : ""),
-      item.ddl === M.localDate() ? "今天" : item.ddl,
+      item.ddl === todayStr ? "今天" : item.ddl,
     );
     deadline.title = "截止 " + item.ddl + (overdue ? " · 已逾期" : "");
     row.append(deadline);
@@ -1022,7 +1166,6 @@ function renderRow(item, depth, number, isPhantomChild = false) {
     ),
   );
 
-  // 恢复历史版本行尾醒目红色 × 一键删除按钮
   row.append(
     button(
       "×",
@@ -1122,11 +1265,36 @@ function applyTheme(theme) {
 }
 
 function undo() {
-  if (!undoStack.length || !ready) return;
+  if (!undoStack.length || !ready || switching) return;
+  redoStack.push(clone(items));
+  if (redoStack.length > MAX_HISTORY_DEPTH) redoStack.shift();
   items = undoStack.pop();
+  syncPinnedUrgent(items);
   editVersion++;
   render();
-  void save("已撤回上一步");
+  void save("已撤回上一步 · Ctrl+Y 可重做");
+}
+
+function redo() {
+  if (!redoStack.length || !ready || switching) return;
+  pushUndoSnapshot(clone(items));
+  items = redoStack.pop();
+  syncPinnedUrgent(items);
+  editVersion++;
+  render();
+  void save("已重做上一步");
+}
+
+/** 批量切换全部任务折叠态，仅在存在实际变化时才触发写盘与记录撤回栈。 */
+function setAllItemsCollapsed(collapsed) {
+  const needsUpdate = items.some((i) => Boolean(i.collapsed) !== collapsed);
+  if (!needsUpdate) {
+    render();
+    return;
+  }
+  mutate(() => {
+    for (const item of items) item.collapsed = collapsed;
+  });
 }
 
 document.addEventListener("DOMContentLoaded", async () => {
@@ -1138,7 +1306,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   $("opacity").value = opacity;
   document.documentElement.style.setProperty("--opacity", opacity / 100);
 
-  // 恢复 4 档字号循环（含历史版本的「小」0.9 档）
+  // 4 档字号循环（小 0.9 / 标准 1.0 / 大 1.15 / 特大 1.3）
   const fontSteps = [
     { scale: 0.9, label: "小" },
     { scale: 1, label: "标准" },
@@ -1146,7 +1314,11 @@ document.addEventListener("DOMContentLoaded", async () => {
     { scale: 1.3, label: "特大" },
   ];
   let fontIndex = Number(pref("fontStepIndex", 1));
-  if (!Number.isInteger(fontIndex) || fontIndex < 0 || fontIndex >= fontSteps.length) {
+  if (
+    !Number.isInteger(fontIndex) ||
+    fontIndex < 0 ||
+    fontIndex >= fontSteps.length
+  ) {
     fontIndex = 1;
   }
   const applyFont = () => {
@@ -1157,7 +1329,7 @@ document.addEventListener("DOMContentLoaded", async () => {
       $("quick-font-btn").textContent = "A" + step.label[0];
       $("quick-font-btn").title = `当前字号：${step.label} · 点击切换`;
     }
-    requestAnimationFrame(fitLastZone);
+    scheduleFitLastZone();
   };
   const cycleFont = () => {
     fontIndex = (fontIndex + 1) % fontSteps.length;
@@ -1166,11 +1338,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   };
   applyFont();
 
-  $("today").textContent = new Intl.DateTimeFormat("zh-CN", {
-    month: "long",
-    day: "numeric",
-    weekday: "long",
-  }).format(new Date());
+  updateTodayBanner();
   $("add-btn").disabled = true;
   if (!api) {
     state("桌面连接失败", "error");
@@ -1181,7 +1349,7 @@ document.addEventListener("DOMContentLoaded", async () => {
     return;
   }
 
-  window.addEventListener("resize", () => requestAnimationFrame(fitLastZone));
+  window.addEventListener("resize", scheduleFitLastZone);
 
   $("add-btn").onclick = addItem;
   $("new-todo-input").onkeydown = (e) => {
@@ -1190,32 +1358,32 @@ document.addEventListener("DOMContentLoaded", async () => {
       addItem();
     }
   };
-  $("zone-select").onchange = updateParentSelect;
+  $("zone-select").onchange = () => updateParentSelect();
   $("undo-btn").onclick = undo;
-  $("pin-btn").onclick = async () => updatePin(await api.togglePin());
+  $("pin-btn").onclick = async () => {
+    try {
+      updatePin(await api.togglePin());
+    } catch (e) {
+      notice(e.message || "切换桌面固定状态失败");
+    }
+  };
   $("close-btn").onclick = async () => {
-    if (await allowDiscard("退出 Todo？")) await api.closeApp();
+    try {
+      if (await allowDiscard("退出 Todo？")) await api.closeApp();
+    } catch (e) {
+      notice(e.message || "退出应用失败");
+    }
   };
 
   // 顶栏一键快捷按钮接线
   $("quick-refresh-btn").onclick = () => void reload();
   $("quick-open-btn").onclick = () => void switchFile();
   $("quick-font-btn").onclick = cycleFont;
-  $("quick-collapse-btn").onclick = () => {
-    mutate(() => {
-      items.forEach((i) => {
-        i.collapsed = true;
-      });
-    });
-  };
+  $("quick-collapse-btn").onclick = () => setAllItemsCollapsed(true);
   $("quick-expand-btn").onclick = () => {
     closedZones = [];
     keep("closedZones", closedZones);
-    mutate(() => {
-      items.forEach((i) => {
-        i.collapsed = false;
-      });
-    });
+    setAllItemsCollapsed(false);
   };
 
   $("refresh-btn").onclick = () => {
@@ -1226,27 +1394,37 @@ document.addEventListener("DOMContentLoaded", async () => {
   $("file-path-bar").onclick = () => void switchFile();
   $("backup-btn").onclick = () => {
     $("settings").open = false;
-    void api.openBackups();
+    void openBackupFolder();
   };
-  $("footer-backup-btn").onclick = () => void api.openBackups();
+  $("footer-backup-btn").onclick = () => void openBackupFolder();
 
   $("retry-btn").onclick = async () => {
-    if (!ready) {
-      acceptLoaded(await api.load());
-      return;
+    try {
+      if (!ready) {
+        acceptLoaded(await api.load());
+        return;
+      }
+      blocked = false;
+      hideNotice();
+      await save();
+    } catch (e) {
+      notice(e.message || "重试失败");
     }
-    blocked = false;
-    hideNotice();
-    await save();
   };
   $("load-btn").onclick = () => void reload();
   $("copy-btn").onclick = async () => {
-    const result = await api.saveCopy(serialize());
-    if (result?.success) {
-      state("副本已保存；原文件尚未同步", "error");
-      $("notice-text").textContent =
-        "当前更改已保存在 " + result.filePath + "，现在可以载入外部版本。";
-    } else if (result) notice(result.error || "保存副本失败", true);
+    try {
+      const result = await api.saveCopy(serialize());
+      if (result?.success) {
+        state("副本已保存；原文件尚未同步", "error");
+        $("notice-text").textContent =
+          "当前更改已保存在 " + result.filePath + "，现在可以载入外部版本。";
+      } else if (result) {
+        notice(result.error || "保存副本失败", true);
+      }
+    } catch (e) {
+      notice(e.message || "保存副本失败", true);
+    }
   };
   $("font-btn").onclick = cycleFont;
 
@@ -1260,7 +1438,7 @@ document.addEventListener("DOMContentLoaded", async () => {
         ? "展开概览卡片"
         : "收起概览为紧凑进度条";
     }
-    requestAnimationFrame(fitLastZone);
+    scheduleFitLastZone();
   };
   const toggleCompact = () => {
     keep("compact", !pref("compact", false));
@@ -1297,17 +1475,14 @@ document.addEventListener("DOMContentLoaded", async () => {
   for (const [id, collapsed] of [
     ["collapse-all", true],
     ["expand-all", false],
-  ])
+  ]) {
     $(id).onclick = () => {
       closedZones = collapsed ? [...zoneOrder] : [];
       keep("closedZones", closedZones);
-      mutate(() =>
-        items.forEach((i) => {
-          i.collapsed = collapsed;
-        }),
-      );
+      setAllItemsCollapsed(collapsed);
       $("settings").open = false;
     };
+  }
 
   const updateAutoStartUI = (enabled) => {
     $("auto-start-btn").textContent = "开机自启：" + (enabled ? "开" : "关");
@@ -1328,8 +1503,12 @@ document.addEventListener("DOMContentLoaded", async () => {
     const auto = await api.getAutoStart();
     updateAutoStartUI(auto);
     const onToggleAuto = async () => {
-      const enabled = await api.toggleAutoStart();
-      updateAutoStartUI(enabled);
+      try {
+        const enabled = await api.toggleAutoStart();
+        updateAutoStartUI(enabled);
+      } catch (e) {
+        notice(e.message || "切换开机自启失败");
+      }
     };
     $("auto-start-btn").onclick = onToggleAuto;
     $("footer-autostart-btn").onclick = onToggleAuto;
@@ -1348,10 +1527,11 @@ document.addEventListener("DOMContentLoaded", async () => {
 document.addEventListener("pointerdown", (e) => {
   if (!$("context-menu").contains(e.target)) $("context-menu").hidden = true;
   if (!$("settings").contains(e.target)) $("settings").open = false;
-  if (pinned && e.target.closest("input,select"))
+  if (pinned && e.target.closest("input,select")) {
     void api.beginTransientEdit().then(() => {
       if (e.target.isConnected) e.target.focus();
     });
+  }
 });
 
 document.addEventListener("keydown", (e) => {
@@ -1381,7 +1561,12 @@ document.addEventListener("keydown", (e) => {
     }
     if (key === "z" && !input && !$("task-dialog").open) {
       e.preventDefault();
-      undo();
+      if (e.shiftKey) redo();
+      else undo();
+    }
+    if (key === "y" && !input && !$("task-dialog").open) {
+      e.preventDefault();
+      redo();
     }
   }
   if (e.key === "Escape") {
@@ -1405,6 +1590,7 @@ api?.onCloseRequested?.(async () => {
   if (await allowDiscard("退出 Todo？")) await api.closeApp();
 });
 
+// 每 15 秒同步检查外部编辑器对本地 Markdown 文件的修改
 setInterval(async () => {
   if (
     !ready ||
@@ -1414,8 +1600,9 @@ setInterval(async () => {
     resizing ||
     switching ||
     $("task-dialog").open
-  )
+  ) {
     return;
+  }
   try {
     const result = await api.load();
     if (!result.success) {
@@ -1435,6 +1622,7 @@ setInterval(async () => {
   }
 }, 15000);
 
+// 每秒轻量巡检：仅当存在到期缓冲任务时才拍快照结算，同时检测跨午夜自动刷新日期与逾期状态
 setInterval(() => {
   if (
     !ready ||
@@ -1444,13 +1632,21 @@ setInterval(() => {
     resizing ||
     switching ||
     $("task-dialog").open
-  )
+  ) {
     return;
+  }
+  const todayNow = M.localDate();
+  if (todayNow !== renderedDay) {
+    updateTodayBanner();
+    render();
+  }
+  const now = Date.now();
+  if (!hasDueSettle(items, now)) return;
   const snapshot = clone(items);
-  if (M.settle(items)) {
+  if (M.settle(items, now)) {
     syncPinnedUrgent(items);
-    undoStack.push(snapshot);
-    if (undoStack.length > 20) undoStack.shift();
+    pushUndoSnapshot(snapshot);
+    redoStack = [];
     editVersion++;
     render();
     void save();
