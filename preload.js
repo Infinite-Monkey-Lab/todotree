@@ -1,3 +1,4 @@
+"use strict";
 const { contextBridge, ipcRenderer } = require("electron");
 
 contextBridge.exposeInMainWorld("todoAPI", {
@@ -14,7 +15,17 @@ contextBridge.exposeInMainWorld("todoAPI", {
   toggleAutoStart: () => ipcRenderer.invoke("toggle-auto-start"),
   getZoneHeights: () => ipcRenderer.invoke("get-zone-heights"),
   saveZoneHeights: (h) => ipcRenderer.invoke("save-zone-heights", h),
-  onPinStateChanged: (callback) =>
-    ipcRenderer.on("pin-state-changed", (_e, pinned) => callback(pinned)),
-  onCloseRequested: (callback) => ipcRenderer.on("close-requested", callback),
+  onPinStateChanged: (callback) => {
+    if (typeof callback !== "function") return () => {};
+    const listener = (_event, pinned) => callback(Boolean(pinned));
+    ipcRenderer.on("pin-state-changed", listener);
+    return () => ipcRenderer.removeListener("pin-state-changed", listener);
+  },
+  onCloseRequested: (callback) => {
+    if (typeof callback !== "function") return () => {};
+    // 不向渲染层透传原生 IpcRendererEvent 对象，避免内部 sender 暴露
+    const listener = () => callback();
+    ipcRenderer.on("close-requested", listener);
+    return () => ipcRenderer.removeListener("close-requested", listener);
+  },
 });
