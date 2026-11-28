@@ -1,7 +1,10 @@
 node_modules/
 dist/
 out/
+release/
 *.exe
+*.blockmap
+*.log
 *.png
 !icon.png
 !docs/demo.png

@@ -145,3 +145,70 @@ test("Chinese top-level numbering formats 1..99+ accurately and settle promotes 
   assert.equal(M.settle(doc.items, 61001), true);
   assert.ok(doc.items[1].order < doc.items[0].order);
 });
+test("repeated parse and serialize round-trips are strictly idempotent without blank-line bloat", () => {
+  const initial =
+    "# Todo\n\n## 目标\n\n- [>] 长期目标\n\n## 待完成\n\n- [ ] 任务一\n  - [ ] 子任务\n\n附注说明\n\n## 已完成\n\n- [x] 已完成任务\n\n## 放弃\n";
+  const firstDoc = M.parse(initial);
+  const s1 = M.serialize(firstDoc.items, firstDoc.blocks);
+  let current = s1;
+  for (let i = 0; i < 5; i++) {
+    const parsed = M.parse(current);
+    const next = M.serialize(parsed.items, parsed.blocks);
+    assert.equal(next, current, `第 ${i + 1} 轮往返序列化应严格幂等`);
+    current = next;
+  }
+});
+test("CommonMark fenced code closing requires no trailing info text", () => {
+  const md = [
+    "## 待完成",
+    "- [ ] real task",
+    "```md",
+    "```not-a-closing-fence",
+    "- [ ] fake task inside code fence",
+    "```",
+  ].join("\n");
+  const parsed = M.parse(md);
+  assert.equal(parsed.items.length, 1);
+  assert.equal(parsed.items[0].text, "real task");
+});
+test("settling a non-goal item marked as goal moves it into goals zone", () => {
+  const doc = M.parse("## 待完成\n- [ ] promote me");
+  doc.items[0].status = "goal";
+  doc.items[0].statusChangedAt = 1000;
+  assert.equal(M.settle(doc.items, 61001), true);
+  assert.equal(doc.items[0].zone, "goals");
+  assert.equal(doc.items[0].statusChangedAt, null);
+});
+test("sanitizes blank or oversized metadata IDs and control characters in task text", () => {
+  const badMeta = encodeURIComponent(JSON.stringify({ id: "   ", p: 123 }));
+  const hugeMeta = encodeURIComponent(
+    JSON.stringify({ id: "x".repeat(200) }),
+  );
+  const doc = M.parse(
+    `## 待完成\n- [ ] a <!-- todotree:${badMeta} -->\n- [ ] b <!-- todotree:${hugeMeta} -->`,
+  );
+  assert.equal(doc.items.length, 2);
+  assert.ok(doc.items[0].id.trim().length > 0 && doc.items[0].id.length <= 128);
+  assert.ok(doc.items[1].id.length <= 128);
+  assert.equal(doc.items[0].parentId, null);
+  doc.items[0].text = "clean\u0007text\nline2";
+  const serialized = M.serialize(doc.items, doc.blocks);
+  assert.ok(serialized.includes("clean text line2"));
+  assert.equal(M.parse(null).items.length, 0);
+});
+test("linear-time tree operations handle 1000 tasks rapidly and accurately", () => {
+  const lines = ["## 待完成"];
+  for (let i = 0; i < 1000; i++) {
+    const indent = i % 5 === 0 ? "" : "  ";
+    lines.push(`${indent}- [ ] task-${i}`);
+  }
+  const start = Date.now();
+  const parsed = M.parse(lines.join("\n"));
+  const out = M.serialize(parsed.items, parsed.blocks);
+  const desc = M.descendants(parsed.items, parsed.items[0].id);
+  const elapsed = Date.now() - start;
+  assert.equal(parsed.items.length, 1000);
+  assert.equal(desc.length, 4);
+  assert.equal(M.parse(out).items.length, 1000);
+  assert.ok(elapsed < 1000, `1000 节点处理耗时过长: ${elapsed}ms`);
+});

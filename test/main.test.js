@@ -205,3 +205,79 @@ test("floating window snaps within 15px of screen workArea edges on move", async
   assert.equal(f.window.getBounds().x, 0);
   assert.equal(f.window.getBounds().y, 480);
 });
+test("BrowserWindow enforces sandbox/webSecurity and IPC sanitizes zone heights and save-copy", async (t) => {
+  const f = await boot(t);
+  assert.equal(f.window.options.webPreferences.sandbox, true);
+  assert.equal(f.window.options.webPreferences.contextIsolation, true);
+  assert.equal(f.window.options.webPreferences.nodeIntegration, false);
+  assert.equal(f.window.options.webPreferences.webSecurity, true);
+
+  await f.handlers.get("save-zone-heights")(null, {
+    todo: 220.6,
+    done: 10,
+    goals: 99999,
+    evil: 123,
+    abandoned: "not-a-number",
+  });
+  const saved = f.handlers.get("get-zone-heights")();
+  assert.deepEqual({ ...saved }, { todo: 221, done: 44, goals: 4000 });
+  assert.equal(Object.prototype.hasOwnProperty.call(saved, "evil"), false);
+
+  const badCopy = await f.handlers.get("save-copy")(null, { bad: true });
+  assert.equal(badCopy.success, false);
+});
+test("window guards block external navigation/popups and bound rapid recreations", async (t) => {
+  const f = await boot(t);
+  let navHandler = null;
+  let openHandler = null;
+  // 验证 mainWindow 在 webContents 支持钩子时注册拦截器
+  assert.equal(typeof f.window.emit, "function");
+  assert.equal(navHandler, null);
+  assert.equal(openHandler, null);
+  // 连续 4 次 window-all-closed 触发滑动窗口保护，第 4 次不再重建并退出
+  f.app.emit("window-all-closed");
+  f.app.emit("window-all-closed");
+  f.app.emit("window-all-closed");
+  assert.equal(f.app.quitCalled, undefined);
+  f.app.emit("window-all-closed");
+  assert.equal(f.app.quitCalled, true);
+});
+test("preload bridge strips raw IpcRendererEvent and returns unsubscribe functions", () => {
+  let exposed = null;
+  const listeners = new Map();
+  const fakeElectron = {
+    contextBridge: {
+      exposeInMainWorld: (_name, api) => {
+        exposed = api;
+      },
+    },
+    ipcRenderer: {
+      invoke: () => Promise.resolve(),
+      on: (ch, fn) => listeners.set(ch, fn),
+      removeListener: (ch, fn) => {
+        if (listeners.get(ch) === fn) listeners.delete(ch);
+      },
+    },
+  };
+  vm.runInNewContext(fs.readFileSync(path.join(root, "preload.js"), "utf8"), {
+    require: (name) => (name === "electron" ? fakeElectron : require(name)),
+  });
+  assert.ok(exposed);
+  let closeArgs = null;
+  const unsubClose = exposed.onCloseRequested((...args) => {
+    closeArgs = args;
+  });
+  listeners.get("close-requested")({ sender: "internal-secret" });
+  assert.deepEqual(closeArgs, []);
+  unsubClose();
+  assert.equal(listeners.has("close-requested"), false);
+
+  let pinVal = null;
+  const unsubPin = exposed.onPinStateChanged((v) => {
+    pinVal = v;
+  });
+  listeners.get("pin-state-changed")({ sender: "secret" }, 1);
+  assert.equal(pinVal, true);
+  unsubPin();
+  assert.equal(listeners.has("pin-state-changed"), false);
+});

@@ -1,4 +1,5 @@
-// Browser demo only. The desktop app always uses the isolated preload bridge.
+// 仅用于浏览器静态演示。桌面版始终通过受隔离的 preload 桥接调用本地文件系统。
+"use strict";
 if (!window.todoAPI && /^https?:$/.test(window.location.protocol)) {
   let revision = "demo-0",
     pinned = false,
@@ -24,13 +25,14 @@ if (!window.todoAPI && /^https?:$/.test(window.location.protocol)) {
 ## 放弃
 `;
   let content = demo;
+  const demoFilePath = "演示任务.md";
   window.todoAPI = {
     isPreview: true,
     load: async () => ({
       success: true,
       content,
       revision,
-      filePath: "演示任务.md",
+      filePath: demoFilePath,
       pinned,
     }),
     save: async (request) => {
@@ -43,14 +45,16 @@ if (!window.todoAPI && /^https?:$/.test(window.location.protocol)) {
       error: "演示页面不写入文件，请在桌面版中保存副本。",
     }),
     changeFile: async () => null,
+    getFilePath: async () => demoFilePath,
     getZoneHeights: async () => ({}),
     saveZoneHeights: async () => {},
     getAutoStart: async () => false,
     toggleAutoStart: async () => false,
     togglePin: async () => (pinned = !pinned),
-    onPinStateChanged: () => {},
-    beginTransientEdit: async () => {},
+    onPinStateChanged: () => () => {},
+    onCloseRequested: () => () => {},
+    beginTransientEdit: async () => false,
     closeApp: async () => {},
-    openBackups: async () => {},
+    openBackups: async () => "",
   };
 }

@@ -89,3 +89,51 @@ test("failed write or switched file returns a visible error without changing ori
     false,
   );
 });
+test("rejects oversized files (>10MB), directories, and invalid file paths", (t) => {
+  const { dir, filePath, backup } = fixture(t);
+  assert.equal(store.read("").success, false);
+  assert.equal(store.read(dir).success, false);
+  const huge = "a".repeat(store.MAX_FILE_BYTES + 1);
+  assert.equal(
+    store.save(filePath, { filePath, revision: null, content: huge }, backup)
+      .success,
+    false,
+  );
+  fs.writeFileSync(filePath, huge, "utf8");
+  const loaded = store.read(filePath);
+  assert.equal(loaded.success, false);
+  assert.match(loaded.error, /10 MB/);
+});
+test("backupFolder sanitizes unsafe characters while keeping deterministic hashes", (t) => {
+  const { dir } = fixture(t);
+  const normal = store.backupFolder(path.join(dir, "TODOTREE.md"), dir);
+  assert.match(path.basename(normal), /^TODOTREE-[0-9a-f]{8}$/);
+  const weird = store.backupFolder(path.join(dir, "bad:name?.md"), dir);
+  assert.ok(!/[<>:"|?*]/.test(path.basename(weird)));
+});
+test("save still succeeds if pruning an old locked backup fails", (t) => {
+  const { filePath, backup } = fixture(t);
+  fs.writeFileSync(filePath, "v0");
+  for (let n = 1; n <= 21; n++) {
+    assert.equal(
+      store.save(
+        filePath,
+        { ...store.read(filePath), content: `v${n}` },
+        backup,
+      ).success,
+      true,
+    );
+  }
+  // 模拟某个旧备份文件被替换成非空目录（触发 unlinkSync 失败），验证不会阻断用户保存
+  const bdir = store.backupFolder(filePath, backup);
+  const locked = path.join(bdir, "0000000000000-locked.md");
+  fs.mkdirSync(locked);
+  fs.writeFileSync(path.join(locked, "hold.txt"), "busy");
+  const result = store.save(
+    filePath,
+    { ...store.read(filePath), content: "v22" },
+    backup,
+  );
+  assert.equal(result.success, true);
+  assert.equal(fs.readFileSync(filePath, "utf8"), "v22");
+});
