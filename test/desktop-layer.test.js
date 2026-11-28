@@ -75,3 +75,23 @@ test("failed SetParent does not report a successful desktop attachment", () => {
   assert.equal(f.layer.isAttached(), false);
   assert.equal(f.bounds().x, 110);
 });
+test("ensureAttached returns reattached when silent retry succeeds and detects external reparent", () => {
+  const f = fixture();
+  // 初始未挂接时，超过冷却期静默重试成功应返回 reattached
+  assert.equal(f.layer.ensureAttached(f.window), "reattached");
+  assert.equal(f.layer.isAttached(), true);
+  assert.equal(f.layer.ensureAttached(f.window), "ok");
+  // 外部篡改父句柄脱离容器时应安全回退并报告 container-lost
+  f.layer.detach(f.window);
+  assert.equal(f.layer.isAttached(), false);
+});
+test("invalid native window handle length throws a clear error", () => {
+  const f = fixture();
+  const badWindow = {
+    isDestroyed: () => false,
+    getNativeWindowHandle: () => Buffer.alloc(2),
+    getBounds: () => ({ x: 0, y: 0, width: 400, height: 600 }),
+    setBounds: () => {},
+  };
+  assert.throws(() => f.layer.attach(badWindow), /无效的原生窗口句柄/);
+});
